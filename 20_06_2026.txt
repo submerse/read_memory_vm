@@ -1,0 +1,169 @@
+SESSION NOTES — 20 June 2026
+Goal: Find camera pitch + yaw VAs for W2S ESP overlay (Fortnite in Win10 QEMU/KVM VM)
+Host: Arch Linux, reads /proc/<qemu_pid>/mem
+
+════════════════════════════════════════════════════════════════════════
+KNOWN GOOD FROM START OF SESSION
+════════════════════════════════════════════════════════════════════════
+  CR3          = 0x259327000  (found via find_real_cr3.py in lobby)
+  RotationInput = 0x7fec769a1dec  (oscillates ±3° with mouse, resets to 0 each frame)
+                  → this is the per-frame mouse delta buffer, NOT a cumulative angle
+  Previous session (19/06/2026) confirmed pitch: 0x7fe8a80cdb18  (STALE — heap changes each restart)
+  Previous session (19/06/2026) confirmed yaw:   0x7fe890763860  (STALE)
+
+════════════════════════════════════════════════════════════════════════
+WHAT WE TRIED AND FAILED
+════════════════════════════════════════════════════════════════════════
+
+1. cam_yaw_scan.py (page-dirty scan, VA range 0x7fe700000000–0x7fee00000000)
+   - Got 13 survivors after dirty+still+move rounds
+   - Survivors: false positives — none tracked pitch/yaw
+   - watch_candidates.py confirmed:
+       0x7fec7766a6d4 = -22.440° → FROZEN despite mouse movement (false positive)
+       0x7fec769a1dec → oscillates-to-zero (RotationInput delta, not camera angle)
+   - Root cause: camera manager NOT allocated in 0x7fe7–0x7fee range this session
+
+2. ctx_dump.py — context scan ±4KB then ±64KB around RotationInput
+   - RotationInput cluster confirmed: 0x7fec769a1de4, 0x7fec769a1dec, 0x7fec769a1df4
+     all in the same struct (input delta buffers, oscillate-to-zero)
+   - 3-phase (still→spin→still) on ±64KB: no cumulative angle candidates
+   - 3-phase on ±256KB: 18 "cumulative" candidates — all game counters/timers
+     (values like exactly 1.00°, 12.00°, 24.00°, 20.00° — round numbers = counters)
+   - Root cause: ControlRotation object is NOT within ±256KB of RotationInput
+
+3. pitch_scan.py v1 — direct value scan, old range 0x7fe700000000–0x7fee00000000
+   - Initial filter f32 in [82, 92]° while looking fully up
+   - Got 7,726 candidates → 7,725 survived still filter (all static constants)
+   - 0 survived look-down filter (look fully down → expect [-92, -82]°)
+   - Confirmed: pitch is NOT in 0x7fe700000000–0x7fee00000000
+
+4. pitch_scan.py v2 — dirty-page approach, same old range
+   - 9,687 dirty pages detected when going from neutral to fully-up
+   - 1,076 f32 candidates in [82, 92]° on dirty pages
+   - 1,075 survived still filter (constants again)
+   - 0 survived look-down → same conclusion, wrong range
+
+════════════════════════════════════════════════════════════════════════
+KEY INSIGHT
+════════════════════════════════════════════════════════════════════════
+  The camera manager (APlayerCameraManager) is a SEPARATE UE5 object from the
+  PlayerController (which holds RotationInput at 0x7fec769a1dec).
+  This session, the camera manager was allocated in the 0x7ff4... region,
+  completely outside the previously known range 0x7fe700000000–0x7fee00000000.
+
+════════════════════════════════════════════════════════════════════════
+WHAT FINALLY WORKED — PITCH
+════════════════════════════════════════════════════════════════════════
+  Script: pitch_scan.py  (backup: pitch_scan_working_20_06_2026.py)
+  Method: dirty-page scan + value range filter
+  Wider scan range: 0x7fe000000000–0x7ff500000000
+
+  Algorithm:
+    1. Hash all pages in wider range while holding still (any angle)
+    2. Look fully UP (~+88°) → re-hash → find dirty pages
+    3. Extract f32 in [70°, 100°] from dirty pages only
+    4. Hold still → stable filter (STILL_THRESH = 0.5°)
+    5. Look fully DOWN (~-88°) → keep values now in [-100°, -70°]
+    6. Live watch to confirm
+
+  RESULT:
+    pitch_va = 0x7ff4372eab18
+    - Looking fully UP   → +88.00°
+    - Looking fully DOWN → -88.00°
+    - Max pitch confirmed: ±88°
+    - Roll at pitch_va+8: small value ~0-4° (probably correct)
+    - YAW at pitch_va+4 is WRONG — not a standard FRotator at this address
+
+════════════════════════════════════════════════════════════════════════
+YAW INVESTIGATION — FALSE LEAD (eaa54 = AIM OFFSET, not world yaw)
+════════════════════════════════════════════════════════════════════════
+  yaw_scan.py survivors included 0x7ff4372eaa54 (pitch - 0xC4 = 196 bytes before pitch).
+  Initial tests looked promising:
+    - Stable when still ✓
+    - Increases when turning left ✓
+    - Decreases when turning right ✓
+
+  LIVE WATCH DATA showed it reaching +92° while pitch was at +88° (fully up).
+  At first seemed OK — thought cap at ~70° was just from limited testing.
+
+  DEFINITIVE TEST: spin continuously LEFT at level pitch (pitch ≈ 0°).
+  Result: value climbed to ~70° then STOPPED climbing, even as mouse kept moving.
+  → 0x7ff4372eaa54 is the AIM OFFSET YAW, not world-space yaw.
+
+  What aim offset yaw is:
+    UE5 stores the angular difference between where the BODY is facing and where
+    the CAMERA is pointing horizontally. Used for aiming animation blending.
+    Clamped to roughly ±70° in this build (full character body rotates to catch up
+    when aim offset exceeds the limit). NOT useful for W2S — world yaw is needed.
+
+  Clue from check_pitch.py live watch (while doing circular moves):
+    - When pitch hit +88° (full up), aim_yaw_va locked at exactly +92° — gimbal behaviour
+    - When looking back down, both values moved again together
+    - The [-4] and [+4] neighbors at eaa54 were large drifting values (~-21 to -36°)
+      consistent with related animation/physics data, not a clean rotation struct
+
+════════════════════════════════════════════════════════════════════════
+YAW — CURRENT STATUS (end of session)
+════════════════════════════════════════════════════════════════════════
+  World-space yaw NOT yet found.
+
+  New script created: yaw_scan_v2.py
+  Strategy: spin PAST the ±70° aim-offset cap and filter for values that change >90°.
+    - eaa54 can only move ~70° before locking → it gets filtered out
+    - True world yaw keeps climbing past ±90° during a continuous spin
+  Phase outline:
+    1. Snapshot all f32 in 0x7ff0–0x7ff6 while still
+    2. Spin LEFT continuously for 6s (well past the 70° aim-offset cap)
+    3. Keep only values that changed by >90° (MIN_DELTA = 91°)
+    4. Still filter (5s)
+    5. Spin RIGHT past 90°, confirm again
+    6. Live watch survivors — world yaw should track continuously L/R without capping
+
+  NOT YET RUN: yaw_scan_v2.py needs to be executed next session.
+
+  Where world yaw might be:
+    - In the same large struct as pitch (0x7ff4372e...) at an unknown offset
+    - Previous session: yaw was 33MB from pitch (separate allocation)
+    - This session: layout is different — the struct at 0x7ff4372e... is large and
+      contains pitch, aim-offset, roll, and likely world yaw somewhere nearby
+
+════════════════════════════════════════════════════════════════════════
+CONFIRMED ADDRESSES (this session, heap changes on restart)
+════════════════════════════════════════════════════════════════════════
+  CR3          = 0x259327000          (saved /tmp/fortnite_cr3.txt)
+  pitch_va     = 0x7ff4372eab18       (saved /tmp/fortnite_pitch_gpa.txt)  CONFIRMED ✓
+  aim_yaw_va   = 0x7ff4372eaa54       (pitch - 0xC4, aim offset ±70°, NOT world yaw)
+  roll_va      = 0x7ff4372eab20       (pitch + 8, small value ~0-4°, probably correct)
+  world_yaw_va = TBD                  (run yaw_scan_v2.py)
+
+════════════════════════════════════════════════════════════════════════
+SCRIPTS WRITTEN / MODIFIED THIS SESSION
+════════════════════════════════════════════════════════════════════════
+  cam_yaw_scan.py                   — restored, auto-timed STILL/MOVE rounds, VA dirty scan
+  watch_candidates.py               — updated with today's candidates + PINNED display
+  ctx_dump.py                       — context dump ±Nkb around anchor, 3-phase, f32+f64
+  pitch_scan.py                     — dirty-page + value range scan (WORKING — found pitch)
+  pitch_scan_working_20_06_2026.py  — backup of working pitch scan
+  yaw_scan.py                       — first yaw scan attempt (found aim offset, not world yaw)
+  yaw_scan_v2.py                    — NEW: >90° delta filter to skip aim offset cap
+  check_pitch.py                    — live watch of pitch + candidate yaw
+
+════════════════════════════════════════════════════════════════════════
+LESSONS LEARNED
+════════════════════════════════════════════════════════════════════════
+  1. Heap layout changes between sessions — never hardcode addresses
+  2. APlayerCameraManager ≠ APlayerController — separate objects, possibly far apart in VA
+  3. Old scan range (0x7fe7–0x7fee) no longer valid — use 0x7fe0–0x7ff5 at minimum
+  4. RotationInput (oscillates-to-zero) is useful as an anchor but not the camera angle
+  5. The still filter with STILL_THRESH=0.5° worked well for pitch detection
+  6. Direct value scan (Cheat Engine style) with tight initial range [70,100]° +
+     dirty page pre-filter was the winning combination
+  7. Dirty page approach alone is insufficient if scan range doesn't cover the object
+  8. A value that tracks left/right movement but CAPS at ±70–90° is AIM OFFSET YAW,
+     not world-space yaw. The definitive test: spin past 90° at level pitch.
+     If it stops — it's aim offset. If it keeps going — it's world yaw.
+  9. Aim offset yaw (eaa54 style) will survive the yaw_scan still+move filters because
+     it IS stable when still and DOES change with horizontal movement — it just can't
+     exceed the animation blend limit. Filter for >90° change to rule it out.
+ 10. When pitch hits ±88° (full up/down), aim offset yaw can lock and exhibit gimbal
+     behaviour — do not mistake this for a normal rotation cap.

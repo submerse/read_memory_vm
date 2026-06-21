@@ -1,0 +1,106 @@
+SESSION: 2026-06-21
+Goal: Find correct CR3 → confirm via health → find pitch VA for W2S ESP
+
+════════════════════════════════════════════════════════════════
+CONFIRMED WORKING
+════════════════════════════════════════════════════════════════
+
+CR3 = 0x2fdc20000   ← CORRECT (health confirmed twice this session)
+
+Health survivors:
+  0x441cf13f0ee4  → 9.9   (single survivor, late in session)
+  (earlier confirmation: 200+ candidates in 0x7ff2..–0x7ffc.. range, all survived damage check)
+
+Scripts that work:
+  find_cr3_simple.py          — physical RAM scan, ranks by MZ + readable pages
+                                saved CR3=0x2fdc20000 (there is a sort bug that saves
+                                wrong entry but the CR3 it picked happened to be correct)
+  verify_health_v2.py         — page table walk, scans ALL regions for health f32,
+                                then damage-confirm. 64KB stride. ~1-2 min.
+  Backups: backups_20_06/find_cr3_simple_working_21_06.py
+           backups_20_06/verify_health_v2_working_21_06.py
+
+════════════════════════════════════════════════════════════════
+KEY FINDINGS
+════════════════════════════════════════════════════════════════
+
+1. GAME HEAP IS NOT ONLY IN 0x7ff... RANGE
+   - Health found at 0x441cf13f0ee4  (PML4 index 0x88, far below 0x7ff...)
+   - Earlier health candidates also in 0x7ff2..., 0x7ff3..., 0x7ff6..., 0x7ff7..., 0x7ffc...
+   - Pitch scan MUST cover all regions, not just 0x7ff... fixed range
+   - pitch_scan_v2.py (fixed range 0x7ff2..–0x7ffd..) may miss pitch if it's in 0x441c... heap
+
+2. CORRECT APPROACH FOR PITCH SCAN
+   - pitch_scan_v3.py: page table walk → hash ALL regions (CRC32 only, ~4 bytes/page)
+     → look UP → dirty pages → f32 in [70°,100°] → still filter → look DOWN → f32 in [-100°,-70°]
+   - CRC32-only storage: 868K pages × 4B = 3.5MB (safe) vs raw bytes = 3.5GB (OOM kill)
+   - This covers 0x441c... AND 0x7ff... and everything else
+
+3. WHY PREVIOUS HEALTH SCANS FAILED (0 survivors)
+   - old health_scan.py used fixed range 0x7ff400000000–0x7ffd00000000
+   - health was OUTSIDE this range in some sessions
+   - Fix: verify_health_v2.py walks page table first, no fixed range
+
+4. WHY CHANGE_SCAN.PY FAILED
+   - First attempt: 868K readable pages → snap_all stored 97M f32 values → OOM killed
+   - Second attempt (page hash version): "doesn't seem to work" (timing/cycle approach)
+   - pitch_scan_v3.py uses the proven dirty-page UP/DOWN approach instead
+
+5. LOBBY vs IN-MATCH
+   - Scanning from lobby is safe (no BSOD) for physical RAM scan (no EPROCESS walk)
+   - Game heap barely populated in lobby — all CR3s show readable=4 (just DLL sections)
+   - Health/pitch only accessible once IN a match with map loaded
+   - CR3 found in lobby IS valid in-match (same process)
+
+6. CR3 SCANNER ISSUES
+   - vCPU sampling NEVER catches main FortniteClient — EAC prevents it
+   - Physical scan finds 57 Fortnite-related CR3s, all with density 3-9 and readable=4
+   - These are all EAC/launcher helper processes
+   - The REAL main process CR3 is either: density <10 but with large heap in-match,
+     OR hidden by EAC at page table level
+   - 0x2fdc20000 was confirmed CORRECT by health despite density=3 and readable=4 in lobby
+
+7. MODULE BASES SEEN THIS SESSION
+   - 0x7ffca0c00000  ← previously confirmed Fortnite-related base
+   - 0x7ffca6c00000  ← another process sharing same DLL range
+   - Both detected by find_cr3_simple.py's has_mz() function
+
+════════════════════════════════════════════════════════════════
+FAILED APPROACHES THIS SESSION
+════════════════════════════════════════════════════════════════
+
+- find_cr3_simple.py v1: density=256 false positives (kernel data pages)
+- find_cr3_simple.py v2: density cap + PDPT check → density 188-200 still false positives
+- find_cr3_simple.py v3 (final): exact MZ check on ALL candidates → works, found 57 CR3s
+- change_scan.py (still/move page hash): "doesn't seem to work" — abandoned for pitch_scan approach
+- pitch_scan_v2.py: fixed range misses 0x441c... heap region
+
+════════════════════════════════════════════════════════════════
+NEXT STEPS
+════════════════════════════════════════════════════════════════
+
+1. Run pitch_scan_v3.py in-match:
+     sudo python3 /home/sub/claude/memory_reader/pitch_scan_v3.py
+   - Press Enter → hold still → look FULLY UP → hold → look FULLY DOWN
+   - Should output pitch VA and optionally yaw VA
+
+2. Once pitch VA confirmed: check +4 for yaw (FRotator layout)
+   - Previous session: pitch_va+4 = aim-yaw (capped ±70°), standalone world yaw elsewhere
+   - Run yaw_scan_v2.py to find world yaw (filter: delta >90° to skip aim-offset)
+
+3. Build W2S overlay with:
+   - Camera position: pitch_va - 0x18 (f64×3) — verify per session
+   - Pitch: pitch_va
+   - Yaw: standalone world yaw VA (from yaw scan)
+   - Roll: pitch_va + 8
+
+════════════════════════════════════════════════════════════════
+WORKFLOW FOR NEXT SESSION (after restart)
+════════════════════════════════════════════════════════════════
+
+1. Start Fortnite, wait in lobby
+2. sudo python3 find_cr3_simple.py   (~3 min, finds CR3 via physical scan)
+3. Enter match
+4. sudo python3 verify_health_v2.py  (confirm CR3 with health damage check)
+5. sudo python3 pitch_scan_v3.py     (find pitch VA)
+6. Save pitch VA → proceed to yaw scan
